@@ -649,11 +649,11 @@ fn load_manifests_into(
             let content = std::fs::read_to_string(&path)
                 .with_context(|| format!("read manifest {}", path.display()))?;
             let mut parser = PuppetParser::new(&content);
-            let defs = parser.parse_definitions().with_context(|| {
-                let (line, col) = source_line_col(&content, parser.position());
+            let defs = parser.parse_definitions().map_err(|err| {
+                let (line, col) = source_line_col(&content, error_offset(&err, &parser));
                 let snippet = content.lines().nth(line - 1).unwrap_or("").trim();
-                format!(
-                    "parse manifest {}:{}:{}: near `{}`",
+                anyhow::anyhow!(
+                    "parse manifest {}:{}:{}: {err}: near `{}`",
                     path.display(),
                     line,
                     col,
@@ -3058,12 +3058,72 @@ fn eval_type_match(
 /// with the offending source line on failure. Used by tests and tooling that
 /// only need to know whether a manifest is accepted by the embedded parser.
 pub fn check_manifest_syntax(source: &str) -> Result<()> {
+    check_manifest_syntax_detailed(source).map_err(|e| {
+        anyhow::anyhow!(
+            "{}:{}: {}: near `{}`",
+            e.line,
+            e.column,
+            e.message,
+            e.snippet
+        )
+    })
+}
+
+/// Structured result of [`check_manifest_syntax_detailed`].
+#[derive(Debug, Clone)]
+pub struct ManifestSyntaxError {
+    pub line: usize,
+    pub column: usize,
+    pub message: String,
+    pub snippet: String,
+}
+
+/// Same parse as [`check_manifest_syntax`] (and as `regent test`'s manifest
+/// loader), but returns the position and message separately so callers such as
+/// `regent validate` can report them as structured issues.
+pub fn check_manifest_syntax_detailed(
+    source: &str,
+) -> std::result::Result<(), ManifestSyntaxError> {
     let mut parser = PuppetParser::new(source);
     parser.parse_definitions().map(|_| ()).map_err(|err| {
-        let (line, col) = source_line_col(source, parser.position());
-        let snippet = source.lines().nth(line - 1).unwrap_or("").trim();
-        anyhow::anyhow!("{line}:{col}: {err}: near `{snippet}`")
+        let (line, column) = source_line_col(source, error_offset(&err, &parser));
+        ManifestSyntaxError {
+            line,
+            column,
+            message: err.to_string(),
+            snippet: source
+                .lines()
+                .nth(line - 1)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+        }
     })
+}
+
+/// A parse error anchored at the offset where the offending construct begins
+/// (for example the opening `[` of a reference that is never closed), rather
+/// than wherever the parser eventually gave up.
+#[derive(Debug)]
+struct SpannedError {
+    offset: usize,
+    message: String,
+}
+
+impl std::fmt::Display for SpannedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SpannedError {}
+
+/// Offset a parse failure should be reported at: the error's own span when it
+/// carries one, otherwise the parser's current position.
+fn error_offset(err: &anyhow::Error, parser: &PuppetParser<'_>) -> usize {
+    err.downcast_ref::<SpannedError>()
+        .map(|e| e.offset)
+        .unwrap_or_else(|| parser.position())
 }
 
 struct PuppetParser<'a> {
@@ -4126,9 +4186,35 @@ impl<'a> PuppetParser<'a> {
                 let path = self.parse_index_path()?;
                 return Ok(Expr::Var(VarRef { name: ident, path }));
             }
+            let open_offset = self.position();
             if self.consume(TokenKind::LBracket) {
-                let title = self.parse_expr()?;
-                self.consume(TokenKind::RBracket);
+                // `File[$a, $b]` references several resources: collect the
+                // comma-separated titles into an array, which evaluation
+                // expands to one reference per element.
+                let mut titles = vec![self.parse_expr()?];
+                while self.consume(TokenKind::Comma) {
+                    if self.peek_kind() == Some(TokenKind::RBracket) {
+                        break; // trailing comma
+                    }
+                    titles.push(self.parse_expr()?);
+                }
+                if !self.consume(TokenKind::RBracket) {
+                    return Err(SpannedError {
+                        offset: open_offset,
+                        message: format!(
+                            "unclosed `[` after `{ident}` (expected `]`, found {})",
+                            self.peek_token()
+                                .map(|t| format!("{:?} '{}'", t.kind, t.text))
+                                .unwrap_or_else(|| "end of file".to_string())
+                        ),
+                    }
+                    .into());
+                }
+                let title = if titles.len() == 1 {
+                    titles.remove(0)
+                } else {
+                    Expr::Array(titles)
+                };
                 return Ok(Expr::ResourceRef {
                     rtype: ident,
                     title: Box::new(title),
@@ -4378,7 +4464,11 @@ impl<'a> PuppetParser<'a> {
             self.index += 1;
             Ok(token)
         } else {
-            Err(anyhow::anyhow!("expected token {:?}", kind))
+            let found = self
+                .peek_token()
+                .map(|t| format!("{:?} '{}'", t.kind, t.text))
+                .unwrap_or_else(|| "end of file".to_string());
+            Err(anyhow::anyhow!("expected token {:?}, found {found}", kind))
         }
     }
 
@@ -4503,14 +4593,22 @@ struct PendingHeredoc {
 
 struct Lexer {
     chars: Vec<char>,
+    /// `byte_offsets[i]` is the byte offset of `chars[i]` in the source (with a
+    /// final entry for end-of-input). Token offsets are byte offsets so that
+    /// `source_line_col` stays exact when multi-byte characters (em dashes in
+    /// comments, accented text) precede the error.
+    byte_offsets: Vec<usize>,
     index: usize,
     pending_heredocs: Vec<PendingHeredoc>,
 }
 
 impl Lexer {
     fn new(input: &str) -> Self {
+        let mut byte_offsets: Vec<usize> = input.char_indices().map(|(b, _)| b).collect();
+        byte_offsets.push(input.len());
         Self {
             chars: input.chars().collect(),
+            byte_offsets,
             index: 0,
             pending_heredocs: Vec::new(),
         }
@@ -4956,7 +5054,11 @@ impl Lexer {
         Token {
             kind,
             text: text.to_string(),
-            offset,
+            offset: self
+                .byte_offsets
+                .get(offset)
+                .copied()
+                .unwrap_or_else(|| self.byte_offsets.last().copied().unwrap_or(0)),
         }
     }
 }
@@ -5817,7 +5919,12 @@ fn epp_eval(source: &str, params: &HashMap<String, PuppetValue>) -> PuppetValue 
     // Lambdas (`$xs.map |$x| { ... }`) are beyond the string-level mini
     // evaluator below — hand them to the real Puppet parser/evaluator, with the
     // template scope as variables.
-    if epp_has_lambda(s) {
+    // Everything else (`=~`/`!~`, `in`, function calls, type matches) also goes
+    // to the real evaluator first; the string-level mini evaluator below is only
+    // a fallback for expressions the parser rejects. `Sensitive(..)`/`.unwrap`
+    // stay on the passthrough path since no distinct Sensitive type is modelled.
+    let sensitive = s.contains("Sensitive(") || s.contains(".unwrap");
+    if !sensitive || epp_has_lambda(s) {
         if let Some(value) = epp_eval_full(s, params) {
             return value;
         }
@@ -7080,6 +7187,59 @@ class foo {
             )
             .expect("class with epp(...) followed by trailing comma must parse");
         assert!(catalog.contains("file", "/y"));
+    }
+
+    fn epp_params(pairs: Vec<(&str, PuppetValue)>) -> PuppetValue {
+        PuppetValue::Hash(
+            pairs
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect::<IndexMap<_, _>>(),
+        )
+    }
+
+    #[test]
+    fn epp_if_with_match_against_type_renders_block() {
+        // `$x =~ NotUndef` used to be read as a single missing variable name and
+        // always evaluated falsy, silently dropping the whole block.
+        let template =
+            "A\n<% if $ttl =~ NotUndef { -%>\nTTL=<%= $ttl %>\nMAX=<%= $max %>\n<% } -%>\nZ\n";
+        let set = epp_params(vec![
+            ("ttl", PuppetValue::String("30d".to_string())),
+            ("max", PuppetValue::Integer(60)),
+        ]);
+        assert_eq!(render_epp(template, &set), "A\nTTL=30d\nMAX=60\nZ\n");
+        let unset = epp_params(vec![
+            ("ttl", PuppetValue::Undef),
+            ("max", PuppetValue::Undef),
+        ]);
+        assert_eq!(render_epp(template, &unset), "A\nZ\n");
+    }
+
+    #[test]
+    fn epp_if_supports_in_regex_and_function_conditions() {
+        let template = concat!(
+            "<% if 'a' in $xs { -%>\nIN\n<% } -%>\n",
+            "<% if $name =~ /^web/ { -%>\nRE\n<% } -%>\n",
+            "<% if $name !~ /^db/ { -%>\nNRE\n<% } -%>\n",
+            "<% if !empty($xs) { -%>\nNE\n<% } -%>\n",
+            "<% if $n =~ Integer[1] { -%>\nINT\n<% } -%>\n",
+        );
+        let params = epp_params(vec![
+            (
+                "xs",
+                PuppetValue::Array(vec![PuppetValue::String("a".to_string())]),
+            ),
+            ("name", PuppetValue::String("web01".to_string())),
+            ("n", PuppetValue::Integer(3)),
+        ]);
+        assert_eq!(render_epp(template, &params), "IN\nRE\nNRE\nNE\nINT\n");
+    }
+
+    #[test]
+    fn epp_trim_markers_strip_surrounding_whitespace() {
+        let template = "a\n  <%- if true { -%>\nb\n  <%- } -%>\nc\n";
+        assert_eq!(render_epp(template, &epp_params(vec![])), "a\nb\nc\n");
     }
 
     #[test]

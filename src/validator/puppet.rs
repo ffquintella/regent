@@ -1,6 +1,6 @@
 //! Puppet validator - Validates Puppet code and syntax
 
-use crate::validator::lint::{LintResult, LintTool};
+use crate::validator::lint::{LintIssue, LintLevel, LintResult, LintTool};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -69,13 +69,25 @@ impl PuppetValidator {
         Ok(())
     }
 
-    fn check_puppet_syntax(&self, dir: &Path, _result: &mut LintResult) -> Result<()> {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().map(|e| e == "pp").unwrap_or(false) {
-                    // Placeholder for actual syntax checking
-                }
+    /// Parse every manifest with the same parser `regent test` uses to load
+    /// them, so validation cannot pass for a module the tester refuses to load.
+    fn check_puppet_syntax(&self, dir: &Path, result: &mut LintResult) -> Result<()> {
+        let mut files = Vec::new();
+        collect_pp_files(dir, &mut files)?;
+        files.sort();
+        for path in files {
+            let source = std::fs::read_to_string(&path)?;
+            if let Err(err) = crate::tester::puppet_eval::check_manifest_syntax_detailed(&source) {
+                result.add_issue(
+                    LintIssue::new(
+                        LintLevel::Error,
+                        "puppet-syntax".to_string(),
+                        format!("{} (near `{}`)", err.message, err.snippet),
+                        path.clone(),
+                    )
+                    .with_line(err.line)
+                    .with_column(err.column),
+                );
             }
         }
         Ok(())
@@ -85,6 +97,18 @@ impl PuppetValidator {
     pub fn module_path(&self) -> &Path {
         &self.module_path
     }
+}
+
+fn collect_pp_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_pp_files(&path, out)?;
+        } else if path.extension().is_some_and(|e| e == "pp") {
+            out.push(path);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -125,5 +149,34 @@ mod tests {
     fn test_puppet_validator_getters() {
         let validator = PuppetValidator::new(".").unwrap();
         assert!(validator.module_path().exists());
+    }
+
+    #[test]
+    fn syntax_check_reports_the_same_parse_errors_as_regent_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifests = dir.path().join("manifests");
+        std::fs::create_dir_all(manifests.join("sub")).unwrap();
+        std::fs::write(
+            manifests.join("ok.pp"),
+            "class ok {\n  notify { 'x': }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            manifests.join("sub/bad.pp"),
+            "# — heading —\nclass bad {\n}\n\nclass worse inherits {\n}\n",
+        )
+        .unwrap();
+        let result = PuppetValidator::new(dir.path())
+            .unwrap()
+            .check_syntax()
+            .unwrap();
+        assert!(
+            !result.success,
+            "a manifest `regent test` rejects must fail validate"
+        );
+        assert_eq!(result.error_count(), 1);
+        let issue = &result.issues[0];
+        assert!(issue.file.ends_with("sub/bad.pp"));
+        assert_eq!(issue.line, Some(5));
     }
 }

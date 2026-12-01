@@ -718,7 +718,7 @@ mod tests {
         let mut file_names = Vec::new();
         for i in 0..archive.len() {
             if let Ok(file) = archive.by_index(i) {
-                file_names.push(file.name().to_string());
+                file_names.push(file.name().unwrap().to_string());
             }
         }
 
