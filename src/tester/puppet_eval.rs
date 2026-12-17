@@ -324,6 +324,10 @@ struct PuppetModule {
     /// Puppet-language functions from every loaded module's `functions/` dir,
     /// keyed by fully-qualified name (`docker::sanitised_name`).
     functions: HashMap<String, FunctionDef>,
+    /// Names of Ruby-implemented functions (`lib/puppet/functions/**/*.rb`,
+    /// legacy `lib/puppet/parser/functions/*.rb`). Regent does not execute
+    /// them; a call is reported instead of silently yielding `undef`.
+    ruby_functions: HashSet<String>,
     /// Maps a Puppet module name (the basename of a loaded module dir) to its
     /// filesystem path, so `epp('foo/bar.epp')` can resolve to
     /// `<paths["foo"]>/templates/bar.epp`.
@@ -536,6 +540,7 @@ impl PuppetModule {
         let mut classes = HashMap::new();
         let mut defines = HashMap::new();
         let mut functions: HashMap<String, FunctionDef> = HashMap::new();
+        let mut ruby_functions: HashSet<String> = HashSet::new();
         let mut module_paths: HashMap<String, std::path::PathBuf> = HashMap::new();
         let mut type_aliases: HashMap<String, TypeSpec> = HashMap::new();
 
@@ -544,6 +549,7 @@ impl PuppetModule {
             register_module_path(&mut module_paths, fixture_path);
             load_type_aliases_into(fixture_path, &mut type_aliases);
             load_functions_into(fixture_path, &mut functions);
+            load_ruby_function_names_into(fixture_path, &mut ruby_functions);
             // Be tolerant: a single broken fixture should not block the run.
             let mut sink = Vec::new();
             if let Err(err) =
@@ -570,12 +576,14 @@ impl PuppetModule {
         // Primary module's aliases overwrite any same-named fixture alias.
         load_type_aliases_into(module_path, &mut type_aliases);
         load_functions_into(module_path, &mut functions);
+        load_ruby_function_names_into(module_path, &mut ruby_functions);
         let hiera = Hiera::load(module_path);
 
         Ok(Self {
             classes,
             defines,
             functions,
+            ruby_functions,
             module_paths,
             primary_manifest_files,
             type_aliases,
@@ -687,6 +695,39 @@ fn load_manifests_into(
         }
     }
     Ok(())
+}
+
+/// Record the names of Ruby-implemented functions: the 4.x API
+/// (`lib/puppet/functions/<ns>/<name>.rb` → `ns::name`) and the legacy 3.x API
+/// (`lib/puppet/parser/functions/<name>.rb` → `name`).
+fn load_ruby_function_names_into(module_path: &Path, names: &mut HashSet<String>) {
+    for root in [
+        module_path.join("lib/puppet/functions"),
+        module_path.join("lib/puppet/parser/functions"),
+    ] {
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rb") {
+                    if let Ok(rel) = path.strip_prefix(&root) {
+                        let name = rel
+                            .with_extension("")
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join("::");
+                        names.insert(name);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Load every Puppet-language function under `<module_path>/functions/`
@@ -872,13 +913,26 @@ enum PuppetDef {
     Define(DefineDef),
 }
 
+/// One `title: attr => value, ...` body of a (possibly multi-body) resource
+/// declaration.
+#[derive(Debug, Clone)]
+struct ResourceBody {
+    titles: Vec<Expr>,
+    attrs: HashMap<String, Expr>,
+    /// `default: { ... }` body — supplies defaults for the other bodies of the
+    /// same declaration instead of declaring a resource.
+    is_default: bool,
+}
+
 #[derive(Debug, Clone)]
 enum Stmt {
     VarAssign(String, Expr),
+    /// A resource declaration: `type { 'title': attr => v; 'other': ... }`.
+    /// Puppet allows several bodies (each with its own title(s) and
+    /// attributes) separated by `;` inside one declaration.
     Resource {
         rtype: String,
-        titles: Vec<Expr>,
-        attrs: HashMap<String, Expr>,
+        bodies: Vec<ResourceBody>,
     },
     /// A resource default: `File { owner => 'root', mode => '0644' }`. A
     /// capitalized type reference followed by an attribute block with no
@@ -1182,6 +1236,8 @@ struct EvalContext<'a> {
     /// type. Merged into each subsequently-declared resource of that type for
     /// any attribute the declaration does not set itself.
     resource_defaults: HashMap<String, HashMap<String, PuppetValue>>,
+    /// Ruby functions already reported as not executed (warn once per name).
+    warned_ruby_functions: HashSet<String>,
     /// The class under test, if the subject is a class. Only this class's
     /// parameters are type-validated — classes pulled in via `include` (whether
     /// from the subject class or from a defined type) are trusted.
@@ -1202,6 +1258,7 @@ impl<'a> EvalContext<'a> {
             evaluated_defines: HashSet::new(),
             declared_resources: HashSet::new(),
             resource_defaults: HashMap::new(),
+            warned_ruby_functions: HashSet::new(),
             subject_class: None,
         }
     }
@@ -1612,65 +1669,74 @@ impl<'a> EvalContext<'a> {
                         self.vars.insert(scoped, scoped_value);
                     }
                 }
-                Stmt::Resource {
-                    rtype,
-                    titles,
-                    attrs,
-                } => {
-                    let mut title_values = Vec::new();
-                    for title_expr in titles {
-                        let value = self.eval_expr(title_expr)?;
-                        match value {
-                            PuppetValue::Array(values) => {
-                                for item in values {
-                                    title_values.push(item.as_string());
+                Stmt::Resource { rtype, bodies } => {
+                    // A `default:` body applies to the other bodies of this
+                    // declaration only.
+                    let mut local_defaults: IndexMap<String, PuppetValue> = IndexMap::new();
+                    for body in bodies.iter().filter(|b| b.is_default) {
+                        local_defaults.extend(self.eval_resource_attrs(&body.attrs)?);
+                    }
+                    for body in bodies.iter().filter(|b| !b.is_default) {
+                        let mut title_values = Vec::new();
+                        for title_expr in &body.titles {
+                            let value = self.eval_expr(title_expr)?;
+                            match value {
+                                PuppetValue::Array(values) => {
+                                    for item in values {
+                                        title_values.push(item.as_string());
+                                    }
                                 }
+                                _ => title_values.push(value.as_string()),
                             }
-                            _ => title_values.push(value.as_string()),
                         }
-                    }
-                    let mut attributes = IndexMap::new();
-                    for (key, expr) in attrs {
-                        attributes.insert(key.clone(), self.eval_expr(expr)?);
-                    }
-                    // Inherit any resource defaults (`File { ... }`) for
-                    // attributes the declaration did not set itself.
-                    if let Some(defaults) = self.resource_defaults.get(&normalize_rtype(rtype)) {
-                        for (key, value) in defaults {
+                        let mut attributes = self.eval_resource_attrs(&body.attrs)?;
+                        // Declaration-local `default:` body fills what the body
+                        // itself did not set, ahead of scope-level defaults.
+                        for (key, value) in &local_defaults {
                             attributes
                                 .entry(key.clone())
                                 .or_insert_with(|| value.clone());
                         }
-                    }
-                    for title in title_values {
-                        let resource_type = normalize_rtype(rtype);
-                        if resource_type == "class" {
-                            let title = normalize_absolute_name(&title).to_string();
-                            self.record_resource_declaration(&resource_type, &title)?;
-                            // Expand the class body first — `evaluate_class` adds
-                            // a bare (attribute-less) class resource — then add
-                            // the declaration's resolved attributes so it wins
-                            // the catalog slot. Otherwise the parameters passed
-                            // at `class { 'x': p => v }` are lost and matchers
-                            // can't introspect them.
-                            if self.module.classes.contains_key(title.as_str()) {
-                                self.evaluate_class_with_params(&title, Some(&attributes))?;
+                        // Inherit any resource defaults (`File { ... }`) for
+                        // attributes the declaration did not set itself.
+                        if let Some(defaults) = self.resource_defaults.get(&normalize_rtype(rtype))
+                        {
+                            for (key, value) in defaults {
+                                attributes
+                                    .entry(key.clone())
+                                    .or_insert_with(|| value.clone());
                             }
+                        }
+                        for title in title_values {
+                            let resource_type = normalize_rtype(rtype);
+                            if resource_type == "class" {
+                                let title = normalize_absolute_name(&title).to_string();
+                                self.record_resource_declaration(&resource_type, &title)?;
+                                // Expand the class body first — `evaluate_class` adds
+                                // a bare (attribute-less) class resource — then add
+                                // the declaration's resolved attributes so it wins
+                                // the catalog slot. Otherwise the parameters passed
+                                // at `class { 'x': p => v }` are lost and matchers
+                                // can't introspect them.
+                                if self.module.classes.contains_key(title.as_str()) {
+                                    self.evaluate_class_with_params(&title, Some(&attributes))?;
+                                }
+                                self.catalog.add(PuppetResource {
+                                    resource_type,
+                                    title: title.clone(),
+                                    attributes: attributes.clone(),
+                                });
+                                continue;
+                            }
+                            self.record_resource_declaration(&resource_type, &title)?;
                             self.catalog.add(PuppetResource {
-                                resource_type,
+                                resource_type: resource_type.clone(),
                                 title: title.clone(),
                                 attributes: attributes.clone(),
                             });
-                            continue;
-                        }
-                        self.record_resource_declaration(&resource_type, &title)?;
-                        self.catalog.add(PuppetResource {
-                            resource_type: resource_type.clone(),
-                            title: title.clone(),
-                            attributes: attributes.clone(),
-                        });
-                        if self.module.defines.contains_key(&resource_type) {
-                            self.instantiate_define(&resource_type, &title, &attributes)?;
+                            if self.module.defines.contains_key(&resource_type) {
+                                self.instantiate_define(&resource_type, &title, &attributes)?;
+                            }
                         }
                     }
                 }
@@ -1951,6 +2017,29 @@ impl<'a> EvalContext<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Evaluate a resource body's attribute map. A `* => $hash` splat is merged
+    /// last: its entries only fill attributes the body did not set itself.
+    fn eval_resource_attrs(
+        &mut self,
+        attrs: &HashMap<String, Expr>,
+    ) -> Result<IndexMap<String, PuppetValue>> {
+        let mut out = IndexMap::new();
+        for (key, expr) in attrs {
+            if key == "*" {
+                continue;
+            }
+            out.insert(key.clone(), self.eval_expr(expr)?);
+        }
+        if let Some(expr) = attrs.get("*") {
+            if let PuppetValue::Hash(entries) = self.eval_expr(expr)? {
+                for (key, value) in entries {
+                    out.entry(key).or_insert(value);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Evaluate `left =~ right`. When the right-hand side is a data-type
@@ -2336,7 +2425,21 @@ impl<'a> EvalContext<'a> {
                         .first()
                         .map(|value| PuppetValue::String(shell_escape(&value.as_string())))
                         .unwrap_or(PuppetValue::Undef),
-                    other => builtins::call(other, &arg_values).unwrap_or(PuppetValue::Undef),
+                    other => match builtins::call(other, &arg_values) {
+                        Some(value) => value,
+                        None => {
+                            let bare = normalize_absolute_name(other);
+                            if self.module.ruby_functions.contains(bare)
+                                && self.warned_ruby_functions.insert(bare.to_string())
+                            {
+                                eprintln!(
+                                    "warning: {bare}() is a Ruby function; Ruby functions are not \
+                                     executed by regent, so the call evaluates to undef"
+                                );
+                            }
+                            PuppetValue::Undef
+                        }
+                    },
                 }
             }
             // Regex literals evaluate to their pattern string; comparison ops
@@ -3243,6 +3346,9 @@ impl<'a> PuppetParser<'a> {
         let mut body = Vec::new();
         let mut result = None;
         while !self.consume(TokenKind::RBrace) && !self.is_eof() {
+            if self.consume(TokenKind::Semicolon) {
+                continue;
+            }
             let is_stmt_keyword = self.peek_token().is_some_and(|t| {
                 t.kind == TokenKind::Ident
                     && matches!(
@@ -3723,14 +3829,8 @@ impl<'a> PuppetParser<'a> {
                     self.consume(TokenKind::RBrace);
                     return Ok(Some(Stmt::ResourceDefault { rtype, attrs }));
                 }
-                let titles = self.parse_titles()?;
-                let attrs = self.parse_attributes()?;
-                self.consume(TokenKind::RBrace);
-                return Ok(Some(Stmt::Resource {
-                    rtype,
-                    titles,
-                    attrs,
-                }));
+                let bodies = self.parse_resource_bodies()?;
+                return Ok(Some(Stmt::Resource { rtype, bodies }));
             }
             // Resource collector: `Foo::Bar<| expr |>`. We don't model
             // virtual/exported-resource realisation, so just skip the body.
@@ -3752,6 +3852,32 @@ impl<'a> PuppetParser<'a> {
         Ok(None)
     }
 
+    /// Parse the bodies of a resource declaration after the opening `{` and
+    /// consume the closing `}`. Bodies are separated by `;`; a trailing `;`
+    /// before `}` is allowed.
+    fn parse_resource_bodies(&mut self) -> Result<Vec<ResourceBody>> {
+        let mut bodies = Vec::new();
+        loop {
+            while self.consume(TokenKind::Semicolon) {}
+            if self.peek_kind() == Some(TokenKind::RBrace) || self.is_eof() {
+                break;
+            }
+            let is_default = self
+                .peek_token()
+                .is_some_and(|t| t.kind == TokenKind::Ident && t.text == "default")
+                && self.tokens.get(self.index + 1).map(|t| t.kind) == Some(TokenKind::Colon);
+            let titles = self.parse_titles()?;
+            let attrs = self.parse_attributes()?;
+            bodies.push(ResourceBody {
+                titles,
+                attrs,
+                is_default,
+            });
+        }
+        self.consume(TokenKind::RBrace);
+        Ok(bodies)
+    }
+
     fn parse_titles(&mut self) -> Result<Vec<Expr>> {
         let mut titles = Vec::new();
         while !self.consume(TokenKind::Colon) && !self.is_eof() {
@@ -3766,7 +3892,11 @@ impl<'a> PuppetParser<'a> {
 
     fn parse_attributes(&mut self) -> Result<HashMap<String, Expr>> {
         let mut attrs = HashMap::new();
-        while !(self.peek_kind() == Some(TokenKind::RBrace)) && !self.is_eof() {
+        while !matches!(
+            self.peek_kind(),
+            Some(TokenKind::RBrace | TokenKind::Semicolon)
+        ) && !self.is_eof()
+        {
             if self.peek_kind() == Some(TokenKind::Comma) {
                 self.index += 1;
                 continue;
@@ -4542,6 +4672,7 @@ enum TokenKind {
     LParen,
     RParen,
     Comma,
+    Semicolon,
     Colon,
     Dot,
     Equal,
@@ -4662,6 +4793,10 @@ impl Lexer {
                     tokens.push(self.make(TokenKind::Comma, ",", offset));
                     self.index += 1;
                 }
+                ';' => {
+                    tokens.push(self.make(TokenKind::Semicolon, ";", offset));
+                    self.index += 1;
+                }
                 '?' => {
                     tokens.push(self.make(TokenKind::Question, "?", offset));
                     self.index += 1;
@@ -4731,8 +4866,14 @@ impl Lexer {
                     self.index += 1;
                 }
                 '+' => {
-                    tokens.push(self.make(TokenKind::Plus, "+", offset));
-                    self.index += 1;
+                    if self.peek_next() == Some('>') {
+                        // `+>` — append-attribute arrow; treated like `=>`.
+                        tokens.push(self.make(TokenKind::FatArrow, "+>", offset));
+                        self.index += 2;
+                    } else {
+                        tokens.push(self.make(TokenKind::Plus, "+", offset));
+                        self.index += 1;
+                    }
                 }
                 '-' => {
                     if self.peek_next() == Some('>') {
@@ -5262,6 +5403,7 @@ fn can_start_regex(prev: Option<&Token>) -> bool {
             // `case` bodies, e.g. `} /^absent$/: { … }`.
             | TokenKind::RBrace
             | TokenKind::Comma
+            | TokenKind::Semicolon
             | TokenKind::Colon
             | TokenKind::Bang
     )
@@ -6520,17 +6662,208 @@ class foo {
             PuppetDef::Class(c) => match &c.body[..] {
                 [Stmt::ResourceDefault { rtype, .. }, Stmt::Resource {
                     rtype: decl,
-                    titles,
-                    ..
+                    bodies,
                 }] => {
                     assert_eq!(rtype, "Apache::Vhost");
                     assert_eq!(decl, "apache::vhost");
-                    assert_eq!(titles.len(), 1);
+                    assert_eq!(bodies.len(), 1);
+                    assert_eq!(bodies[0].titles.len(), 1);
                 }
                 other => panic!("unexpected body: {other:?}"),
             },
             _ => panic!("expected class def"),
         }
+    }
+
+    // ---- multi-body resource declarations ---------------------------------
+
+    /// Parse `class foo { <body> }` and return the single `Stmt::Resource`'s
+    /// bodies.
+    fn parse_bodies(body: &str) -> Vec<ResourceBody> {
+        let src = format!("class foo {{\n{body}\n}}\n");
+        let mut parser = PuppetParser::new(&src);
+        let defs = parser.parse_definitions().expect("parse");
+        match &defs[0] {
+            PuppetDef::Class(c) => match &c.body[..] {
+                [Stmt::Resource { bodies, .. }] => bodies.clone(),
+                other => panic!("expected one resource, got {other:?}"),
+            },
+            _ => panic!("expected class def"),
+        }
+    }
+
+    #[test]
+    fn ruby_functions_are_discovered_by_qualified_name() {
+        let dir = write_module("foo", "class foo {}");
+        let f4 = dir.path().join("lib/puppet/functions/foo");
+        std::fs::create_dir_all(&f4).unwrap();
+        std::fs::write(f4.join("intersect_lists.rb"), "# ruby").unwrap();
+        let f3 = dir.path().join("lib/puppet/parser/functions");
+        std::fs::create_dir_all(&f3).unwrap();
+        std::fs::write(f3.join("legacy_fn.rb"), "# ruby").unwrap();
+        let mut names = HashSet::new();
+        load_ruby_function_names_into(dir.path(), &mut names);
+        assert!(names.contains("foo::intersect_lists"), "{names:?}");
+        assert!(names.contains("legacy_fn"), "{names:?}");
+    }
+
+    #[test]
+    fn multi_body_two_bodies() {
+        let b = parse_bodies("pam::access { 'a': x => 1; 'b': x => 2; }");
+        assert_eq!(b.len(), 2);
+        assert!(b.iter().all(|x| x.attrs.contains_key("x")));
+    }
+
+    #[test]
+    fn multi_body_three_bodies_real_world_snippet() {
+        let b = parse_bodies(
+            r#"pam::access {
+              'root-cron':
+                permission => '+',
+                entity     => 'root',
+                origin     => 'cron crond :0 tty1',
+                priority   => '10';
+              'pe-cron':
+                permission => '+',
+                entity     => 'pe-postgres',
+                origin     => 'cron crond :0 tty1',
+                priority   => '20';
+              'ALL':
+                permission => '-',
+                entity     => 'ALL',
+                origin     => 'ALL',
+                priority   => '80';
+            }"#,
+        );
+        assert_eq!(b.len(), 3);
+        assert!(b.iter().all(|x| x.attrs.len() == 4));
+    }
+
+    #[test]
+    fn multi_body_no_trailing_terminator() {
+        let b = parse_bodies("foo { 'a': x => 1; 'b': x => 2 }");
+        assert_eq!(b.len(), 2);
+    }
+
+    #[test]
+    fn multi_body_trailing_semicolon_and_comma() {
+        let b = parse_bodies("foo { 'a': x => 1,; 'b': x => 2,; }");
+        assert_eq!(b.len(), 2);
+        let b = parse_bodies("foo { 'a': x => 1, y => 2, }");
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].attrs.len(), 2);
+    }
+
+    #[test]
+    fn multi_body_array_and_variable_titles() {
+        let b = parse_bodies("foo { ['a', 'b']: x => 1; $t: x => 2 }");
+        assert_eq!(b.len(), 2);
+        assert!(matches!(b[0].titles[0], Expr::Array(_)));
+        assert!(matches!(b[1].titles[0], Expr::Var(_)));
+    }
+
+    #[test]
+    fn multi_body_default_body() {
+        let b = parse_bodies("foo { default: x => 1; 'a': y => 2; 'b': y => 3 }");
+        assert_eq!(b.len(), 3);
+        assert!(b[0].is_default);
+        assert!(!b[1].is_default && !b[2].is_default);
+    }
+
+    #[test]
+    fn multi_body_mixed_separators_append_and_splat() {
+        let b = parse_bodies("foo { 'a': x => 1, y +> 2; 'b': * => $h, z => 3,; 'c': w => 4 }");
+        assert_eq!(b.len(), 3);
+        assert!(b[0].attrs.contains_key("y"));
+        assert!(b[1].attrs.contains_key("*") && b[1].attrs.contains_key("z"));
+    }
+
+    #[test]
+    fn multi_body_declaration_yields_one_resource_per_body() {
+        let manifest = r#"
+            class foo {
+              pam::access {
+                'root-cron':
+                  permission => '+',
+                  priority   => '10';
+                'pe-cron':
+                  permission => '+',
+                  priority   => '20';
+                'ALL':
+                  permission => '-',
+                  priority   => '80';
+              }
+            }
+        "#;
+        let dir = write_module("foo", manifest);
+        let evaluator = PuppetEvaluator::new(dir.path()).unwrap();
+        let catalog = evaluator
+            .evaluate_class(
+                "foo",
+                &PuppetValue::Hash(IndexMap::new()),
+                &PuppetValue::Hash(IndexMap::new()),
+            )
+            .expect("evaluate");
+        for (title, perm, prio) in [
+            ("root-cron", "+", "10"),
+            ("pe-cron", "+", "20"),
+            ("ALL", "-", "80"),
+        ] {
+            let r = catalog
+                .find("pam::access", title)
+                .unwrap_or_else(|| panic!("pam::access[{title}] missing"));
+            assert_eq!(
+                r.attributes.get("permission"),
+                Some(&PuppetValue::String(perm.into()))
+            );
+            assert_eq!(
+                r.attributes.get("priority"),
+                Some(&PuppetValue::String(prio.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn multi_body_default_and_splat_are_applied() {
+        let manifest = r#"
+            class foo {
+              $h = { 'mode' => '0600', 'owner' => 'bob' }
+              file {
+                default: owner => 'root', mode => '0644';
+                '/a': ensure => file;
+                '/b': * => $h, owner => 'alice';
+              }
+            }
+        "#;
+        let dir = write_module("foo", manifest);
+        let evaluator = PuppetEvaluator::new(dir.path()).unwrap();
+        let catalog = evaluator
+            .evaluate_class(
+                "foo",
+                &PuppetValue::Hash(IndexMap::new()),
+                &PuppetValue::Hash(IndexMap::new()),
+            )
+            .expect("evaluate");
+        assert!(catalog.find("file", "default").is_none());
+        let a = catalog.find("file", "/a").expect("/a");
+        assert_eq!(
+            a.attributes.get("owner"),
+            Some(&PuppetValue::String("root".into()))
+        );
+        assert_eq!(
+            a.attributes.get("mode"),
+            Some(&PuppetValue::String("0644".into()))
+        );
+        let b = catalog.find("file", "/b").expect("/b");
+        assert_eq!(
+            b.attributes.get("owner"),
+            Some(&PuppetValue::String("alice".into()))
+        );
+        assert_eq!(
+            b.attributes.get("mode"),
+            Some(&PuppetValue::String("0600".into()))
+        );
+        assert!(!b.attributes.contains_key("*"));
     }
 
     #[test]

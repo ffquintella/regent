@@ -879,6 +879,7 @@ end
         let supported_os_literal = render_supported_os_ruby(supported_os);
         let codenames_literal = render_codenames_ruby();
         let facter_sources_literal = format!("{:?}", read_facter_sources(&self.config.module_path));
+        let regent_version = env!("CARGO_PKG_VERSION");
         format!(
             r##"
 begin
@@ -1519,14 +1520,53 @@ begin
   # `super()` mis-resolves; with `block.call` there is no such frame and `super`
   # correctly targets the parent context's same-named let method. `self` is the
   # spec's top-level object either way, so the DSL helpers remain in scope.
-  def describe(subject, &block)
+  # Trailing metadata (`describe 'x', :type => :class do`, `type: :class`,
+  # `:include_class => ...`) is accepted and ignored, as the evaluator infers
+  # what is being described from the name. `RSpec.describe` is an alias.
+  def describe(subject, *_metadata, &block)
     RegentSpec.push_context(subject.to_s, subject.to_s) do
       block.call
     end
   end
-  def context(subject, &block)
+  def context(subject, *_metadata, &block)
     RegentSpec.push_context(subject.to_s, nil) do
       block.call
+    end
+  end
+  $regent_spec_main = self
+  # Lets a spec detect that it runs under regent rather than rspec-puppet:
+  # `defined?(Regent)` is truthy only here (`RSpec::Puppet` exists in both).
+  module Regent
+    VERSION = "{regent_version}"
+  end
+  # Artichoke parses `defined?(X)` as a plain method call, so the spec loader
+  # rewrites `defined?(X)` (constants, globals, method names) into
+  # `__regent_defined?("X")`, which resolves the name safely: an undefined
+  # constant yields nil instead of raising NameError. Local variables cannot be
+  # seen from here and report nil.
+  def __regent_defined?(name)
+    name = name.to_s
+    if name =~ /\A(::)?[A-Z]\w*(::[A-Z]\w*)*\z/
+      begin
+        name.sub(/\A::/, "").split("::").inject(Object) {{ |scope, part| scope.const_get(part) }}
+        "constant"
+      rescue NameError
+        nil
+      end
+    elsif name =~ /\A\$\w+\z/
+      global_variables.map(&:to_s).include?(name) ? "global-variable" : nil
+    elsif name =~ /\A[a-z_]\w*[?!]?\z/
+      respond_to?(name, true) ? "method" : nil
+    else
+      "expression"
+    end
+  end
+  module RSpec
+    def self.describe(*args, &block)
+      $regent_spec_main.send(:describe, *args, &block)
+    end
+    def self.context(*args, &block)
+      $regent_spec_main.send(:context, *args, &block)
     end
   end
   def shared_examples(name, &block)
@@ -2084,10 +2124,17 @@ end
                     if exists {
                         continue;
                     }
-                    let contents = match std::fs::read(path) {
+                    let mut contents = match std::fs::read(path) {
                         Ok(contents) => contents,
                         Err(_) => continue,
                     };
+                    if is_spec_source(path) {
+                        if let Ok(text) = std::str::from_utf8(&contents) {
+                            if text.contains("defined?") {
+                                contents = rewrite_defined_calls(text).into_bytes();
+                            }
+                        }
+                    }
                     let alias_contents = relative
                         .strip_prefix("rspec")
                         .ok()
@@ -3213,6 +3260,35 @@ fn render_codenames_ruby() -> String {
         .map(|(k, v)| format!("{} => {}", ruby_string_literal(k), ruby_string_literal(v)))
         .collect();
     format!("{{ {} }}", items.join(", "))
+}
+
+/// Artichoke parses `defined?(X)` as an ordinary method call (so an undefined
+/// constant raises before the call). Rewrite the simple forms specs use —
+/// `defined?(Const::Path)`, `defined?($global)`, `defined?(method_name)` and
+/// the paren-less constant form — into `__regent_defined?("X")`.
+fn rewrite_defined_calls(source: &str) -> String {
+    use std::sync::OnceLock;
+    static PAREN: OnceLock<regex::Regex> = OnceLock::new();
+    static BARE: OnceLock<regex::Regex> = OnceLock::new();
+    let paren = PAREN.get_or_init(|| {
+        regex::Regex::new(r"\bdefined\?\s*\(\s*((?:::)?[A-Za-z_$][\w:]*[?!]?)\s*\)").unwrap()
+    });
+    let bare = BARE.get_or_init(|| {
+        regex::Regex::new(r"\bdefined\?\s+((?:::)?[A-Z]\w*(?:::[A-Z]\w*)*)").unwrap()
+    });
+    let step = paren.replace_all(source, |caps: &regex::Captures| {
+        format!("__regent_defined?({})", ruby_string_literal(&caps[1]))
+    });
+    bare.replace_all(&step, |caps: &regex::Captures| {
+        format!("__regent_defined?({})", ruby_string_literal(&caps[1]))
+    })
+    .into_owned()
+}
+
+fn is_spec_source(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with("_spec.rb") || n == "spec_helper.rb")
 }
 
 fn ruby_string_literal(value: &str) -> String {

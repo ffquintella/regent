@@ -142,3 +142,45 @@ end
     assert_eq!(cases.len(), 2, "{cases:?}");
     assert!(all_passed(&cases), "{cases:?}");
 }
+
+#[test]
+fn describe_accepts_metadata_hash_and_rspec_describe() {
+    let cases = run(
+        MANIFEST,
+        r#"
+RSpec.describe 'demo', :type => :class do
+  it { is_expected.to compile }
+end
+describe 'demo', type: :class do
+  it { is_expected.to contain_notify('n') }
+end
+describe 'demo', :include_class => 'x', :type => :class do
+  context 'nested', :foo => :bar do
+    it { is_expected.to contain_file('/tmp/x') }
+  end
+end
+"#,
+    );
+    assert_eq!(cases.len(), 3, "{cases:?}");
+    assert!(all_passed(&cases), "{cases:?}");
+}
+
+#[test]
+fn defined_predicate_works_for_constants_and_detects_regent() {
+    let cases = run(
+        MANIFEST,
+        r#"
+under_regent = defined?(Regent)
+has_puppet   = defined?(RSpec::Puppet)
+missing      = defined?(Definitely::Missing)
+describe 'demo' do
+  it { is_expected.to compile }
+  it('detects regent') { expect(under_regent).to eq('constant') }
+  it('sees RSpec::Puppet') { expect(has_puppet).to eq('constant') }
+  it('undefined const is nil') { expect(missing).to eq(nil) }
+end
+"#,
+    );
+    assert_eq!(cases.len(), 4, "{cases:?}");
+    assert!(all_passed(&cases), "{cases:?}");
+}
