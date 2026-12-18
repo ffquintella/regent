@@ -163,6 +163,39 @@ pub(super) fn call(name: &str, args: &[PuppetValue]) -> Option<PuppetValue> {
             args.iter().for_each(|a| flat(a, &mut out));
             V::Array(out)
         }
+        // stdlib `any2array(value...)`: arrays pass through, hashes become
+        // flat `[k, v, ...]` lists, undef/empty string become `[]`, and any
+        // other value is wrapped in a single-element array.
+        "any2array" => match args {
+            [] => V::Array(vec![]),
+            [V::Array(items)] => V::Array(items.clone()),
+            [V::Hash(m)] => V::Array(
+                m.iter()
+                    .flat_map(|(k, v)| [V::String(k.clone()), v.clone()])
+                    .collect(),
+            ),
+            [V::Undef] => V::Array(vec![]),
+            [V::String(s)] if s.is_empty() => V::Array(vec![]),
+            [single] => V::Array(vec![single.clone()]),
+            many => V::Array(many.to_vec()),
+        },
+        // stdlib `delete_undef_values`: remove undef entries from an array or hash.
+        "delete_undef_values" => match first {
+            Some(V::Array(items)) => V::Array(
+                items
+                    .iter()
+                    .filter(|i| !matches!(i, V::Undef))
+                    .cloned()
+                    .collect(),
+            ),
+            Some(V::Hash(m)) => V::Hash(
+                m.iter()
+                    .filter(|(_, v)| !matches!(v, V::Undef))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            ),
+            other => other.cloned().unwrap_or(V::Undef),
+        },
         "strip" => V::String(as_str(first).trim().to_string()),
         "lstrip" => V::String(as_str(first).trim_start().to_string()),
         "rstrip" => V::String(as_str(first).trim_end().to_string()),
@@ -278,4 +311,28 @@ pub(super) fn call(name: &str, args: &[PuppetValue]) -> Option<PuppetValue> {
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod stdlib_array_tests {
+    use super::*;
+    use PuppetValue as V;
+
+    #[test]
+    fn any2array_wraps_and_flattens() {
+        assert_eq!(call("any2array", &[V::Undef]), Some(V::Array(vec![])));
+        assert_eq!(
+            call("any2array", &[V::String("a".into())]),
+            Some(V::Array(vec![V::String("a".into())]))
+        );
+    }
+
+    #[test]
+    fn delete_undef_values_drops_undef() {
+        let arr = V::Array(vec![V::Undef, V::String("x".into())]);
+        assert_eq!(
+            call("delete_undef_values", &[arr]),
+            Some(V::Array(vec![V::String("x".into())]))
+        );
+    }
 }

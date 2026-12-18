@@ -2415,6 +2415,14 @@ impl<'a> EvalContext<'a> {
                         }
                         value
                     }
+                    // stdlib `is_a(value, Type)`: structural type match against
+                    // the original type AST (not its rendered string).
+                    "is_a" => match (arg_values.first(), args.get(1)) {
+                        (Some(value), Some(Expr::Type(spec))) => PuppetValue::Bool(
+                            eval_type_match(value, spec, &self.module.type_aliases),
+                        ),
+                        _ => PuppetValue::Undef,
+                    },
                     // stdlib `shell_escape(string)` (`shellescape`) — escape a
                     // value so it's safe to splice into a shell command, mirroring
                     // Ruby's `Shellwords.escape`. Returning the escaped string
